@@ -57,8 +57,8 @@ github.com/cavaliergopher/rpm
 # github.com/clipperhouse/uax29/v2 v2.7.0
 ## explicit; go 1.18
 github.com/clipperhouse/uax29/v2/graphemes
-# github.com/codeclysm/extract/v4 v4.0.0
-## explicit; go 1.22
+# github.com/codeclysm/extract/v4 v4.0.2
+## explicit; go 1.26.0
 github.com/codeclysm/extract/v4
 # github.com/containerd/console v1.0.5
 ## explicit; go 1.13
@@ -125,7 +125,7 @@ github.com/inconshreveable/mousetrap
 # github.com/juju/errors v1.0.0
 ## explicit; go 1.18
 github.com/juju/errors
-# github.com/klauspost/compress v1.20.0
+# github.com/klauspost/compress v1.20.3
 ## explicit; go 1.25
 github.com/klauspost/compress
 github.com/klauspost/compress/flate
@@ -296,8 +296,8 @@ golang.org/x/net/internal/socket
 golang.org/x/net/ipv4
 golang.org/x/net/ipv6
 golang.org/x/net/publicsuffix
-# golang.org/x/sys v0.47.0
-## explicit; go 1.25.0
+# golang.org/x/sys v0.49.0
+## explicit; go 1.26.0
 golang.org/x/sys/cpu
 golang.org/x/sys/plan9
 golang.org/x/sys/unix

@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/BooleanCat/go-functional v1.1.0
 	github.com/YoshikiShibata/gostream v0.0.0-20231110221303-1f6d7dc07388
-	github.com/codeclysm/extract/v4 v4.0.0
+	github.com/codeclysm/extract/v4 v4.0.2
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/google/go-github/v57 v57.0.0
 	github.com/hashicorp/go-version v1.9.0
@@ -39,7 +39,7 @@ require (
 	github.com/icza/bitio v1.1.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/juju/errors v1.0.0 // indirect
-	github.com/klauspost/compress v1.20.0 // indirect
+	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/lithammer/fuzzysearch v1.1.8 // indirect
 	github.com/mattn/go-runewidth v0.0.20 // indirect
 	github.com/mewkiz/flac v1.0.14 // indirect
@@ -63,7 +63,7 @@ require (
 	golang.org/x/crypto v0.55.0 // indirect
 	golang.org/x/exp v0.0.0-20250811191247-51f88131bc50 // indirect
 	golang.org/x/net v0.57.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/term v0.45.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	golift.io/ape v0.2.0 // indirect
