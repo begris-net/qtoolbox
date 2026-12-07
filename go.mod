@@ -1,6 +1,6 @@
 module github.com/begris-net/qtoolbox
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/BooleanCat/go-functional v1.1.0
@@ -10,7 +10,7 @@ require (
 	github.com/google/go-github/v57 v57.0.0
 	github.com/hashicorp/go-version v1.9.0
 	github.com/imroc/req/v3 v3.59.0
-	github.com/mariomac/gostream v0.10.1
+	github.com/mariomac/gostream v1.0.0
 	github.com/mitchellh/go-homedir v1.1.0
 	github.com/pterm/pterm v0.12.83
 	github.com/spf13/cobra v1.10.2
