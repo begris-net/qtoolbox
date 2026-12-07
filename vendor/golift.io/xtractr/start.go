@@ -30,14 +30,21 @@ type Config struct {
 	// Streaming formats ignore this. 0 or 1 = sequential (current behavior).
 	// Total concurrent I/O = Parallel * FileWorkers.
 	FileWorkers int
-	// Filemode used when writing files, tar ignores this, so does Windows.
+	// FileMode is the mode passed to open for extracted files. Umask still
+	// applies. Zero uses DefaultFileMode. Setuid, setgid, and sticky are
+	// discarded. Archive execute bits are kept only when the Xtract or XFile
+	// sets PreserveExec.
 	FileMode os.FileMode
-	// Filemode used when writing folders, tar ignores this.
+	// DirMode is the mode for extracted directories. Umask still applies.
+	// Zero uses DefaultDirMode. Setuid, setgid, and sticky are discarded.
 	DirMode os.FileMode
 	// When true, if extractions would overwrite the final folder,
 	// a suffix is added instead. ie. .1, .2, .3, etc.
 	// Default is false because a misconfiguration may fill your disk.
 	TryNames bool
+	// DisableSparse writes zero bytes instead of holes for every job in the
+	// queue. Off, a run of 32 KiB of zeros is stored as a hole.
+	DisableSparse bool
 	// The suffix used for temporary folders and to brand cross-device copy
 	// siblings as a known extra extension (e.g. movie.mkv.xtractr_partial).
 	// Empty uses DefaultSuffix.
@@ -51,7 +58,9 @@ type Config struct {
 	// Used when Xtract.MaxFiles is 0.
 	MaxFiles int
 	// MaxRatio is the default per-archive totalWritten / archive compressed size.
-	// Extras keep the parent size. 0 means unlimited. Used when Xtract.MaxRatio is 0.
+	// Extras keep the parent size. Intermediate archives this tracker wrote are
+	// left out of the numerator when extracted. 0 means unlimited.
+	// Used when Xtract.MaxRatio is 0.
 	MaxRatio float64
 	// MaxNested is the default maximum archives extracted from one source folder's
 	// extras pass. 0 or negative means unlimited. Used when Xtract.MaxNested is 0.
@@ -119,13 +128,8 @@ func (x *Xtractr) Start() error {
 
 // parseConfig verifies sane config data and returns the Xtractr struct.
 func parseConfig(config *Config) *Xtractr {
-	if config.FileMode == 0 {
-		config.FileMode = DefaultFileMode
-	}
-
-	if config.DirMode == 0 {
-		config.DirMode = DefaultDirMode
-	}
+	config.FileMode = permMode(config.FileMode, DefaultFileMode)
+	config.DirMode = permMode(config.DirMode, DefaultDirMode)
 
 	if config.Parallel < 1 {
 		config.Parallel = 1
