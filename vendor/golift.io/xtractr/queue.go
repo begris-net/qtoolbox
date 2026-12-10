@@ -39,6 +39,9 @@ type Xtract struct {
 	DeleteOrig bool
 	// Create a log (.txt) file of the extraction information.
 	LogFile bool
+	// PreserveExec keeps archive execute bits for each class FileMode already
+	// grants. Off, Config.FileMode is the mode passed to open. Umask still applies.
+	PreserveExec bool
 	// Callback Function, runs twice per queued item.
 	CBFunction func(*Response)
 	// Callback Channel, msg sent twice per queued item.
@@ -64,7 +67,10 @@ type Xtract struct {
 	MaxFiles int
 	// MaxRatio is totalWritten / that archive's compressed size. Extras keep
 	// the parent size (child sizes are not added) and share the tighter
-	// leftover. 0 means unlimited; when 0, Config.MaxRatio is used.
+	// leftover. An intermediate archive this tracker already wrote is left
+	// out of the numerator while it is extracted; MaxBytes still counts it.
+	// The extra still has to fit every sibling budget after that omission.
+	// 0 means unlimited; when 0, Config.MaxRatio is used.
 	// Standalone XFile remains per-archive.
 	MaxRatio float64
 	// MaxNested is the maximum archives extracted from one source folder's
@@ -224,35 +230,7 @@ func (x *Xtractr) decompressFolders(resp *Response) error {
 			output = filepath.Join(resp.Output, strings.TrimPrefix(subDir, resp.X.Path))
 		}
 
-		subResp := &Response{
-			X: &Xtract{
-				Filter: Filter{
-					Path:          subDir,
-					ExcludeSuffix: resp.X.ExcludeSuffix,
-					AllowSymlinks: resp.X.AllowSymlinks,
-				},
-				Name:             resp.X.Name,
-				Password:         resp.X.Password,
-				Passwords:        resp.X.Passwords,
-				DisableRecursion: resp.X.DisableRecursion,
-				RecurseISO:       resp.X.RecurseISO,
-				ExtractTo:        resp.X.ExtractTo,
-				DeleteOrig:       resp.X.DeleteOrig,
-				TempFolder:       resp.X.TempFolder,
-				LogFile:          resp.X.LogFile,
-				Updates:          resp.X.Updates,
-				Progress:         resp.X.Progress,
-				MaxBytes:         resp.X.MaxBytes,
-				MaxFiles:         resp.X.MaxFiles,
-				MaxRatio:         resp.X.MaxRatio,
-				MaxNested:        resp.X.MaxNested,
-				ExtrasMaxDepth:   resp.X.ExtrasMaxDepth,
-				APEOpts:          resp.X.APEOpts,
-			},
-			Started:  resp.Started,
-			Output:   output,
-			Archives: ArchiveList{subDir: resp.Archives[subDir]},
-		}
+		subResp := folderResponse(resp, subDir, output)
 
 		err := x.decompressFiles(subResp)
 		resp.NewFiles = append(resp.NewFiles, subResp.NewFiles...)
@@ -276,6 +254,41 @@ func (x *Xtractr) decompressFolders(resp *Response) error {
 	resp.Archives = allArchives
 
 	return nil
+}
+
+// folderResponse is one source folder's extract. The queued job is copied so a
+// later field, such as PreserveExec, is not dropped on this pass.
+func folderResponse(resp *Response, subDir, output string) *Response {
+	return &Response{
+		X: &Xtract{
+			Filter: Filter{
+				Path:          subDir,
+				ExcludeSuffix: resp.X.ExcludeSuffix,
+				AllowSymlinks: resp.X.AllowSymlinks,
+			},
+			Name:             resp.X.Name,
+			Password:         resp.X.Password,
+			Passwords:        resp.X.Passwords,
+			DisableRecursion: resp.X.DisableRecursion,
+			RecurseISO:       resp.X.RecurseISO,
+			ExtractTo:        resp.X.ExtractTo,
+			DeleteOrig:       resp.X.DeleteOrig,
+			TempFolder:       resp.X.TempFolder,
+			LogFile:          resp.X.LogFile,
+			PreserveExec:     resp.X.PreserveExec,
+			Updates:          resp.X.Updates,
+			Progress:         resp.X.Progress,
+			MaxBytes:         resp.X.MaxBytes,
+			MaxFiles:         resp.X.MaxFiles,
+			MaxRatio:         resp.X.MaxRatio,
+			MaxNested:        resp.X.MaxNested,
+			ExtrasMaxDepth:   resp.X.ExtrasMaxDepth,
+			APEOpts:          resp.X.APEOpts,
+		},
+		Started:  resp.Started,
+		Output:   output,
+		Archives: ArchiveList{subDir: resp.Archives[subDir]},
+	}
 }
 
 func (x *Xtractr) finishExtract(resp *Response, err error) {
@@ -310,12 +323,14 @@ func (x *Xtractr) finishExtract(resp *Response, err error) {
 }
 
 // weExtractedAnISO makes sure we do not recurse into an ISO file.
+// .iso and .img both count: a folder search and a direct extract use the same disc reader.
 // If an iso was found in the same directory as other archives,
 // it will prevent the other archives from extracting recursively.
 func weExtractedAnISO(resp *Response) bool {
 	for _, archives := range resp.Archives {
 		for _, archive := range archives {
-			if strings.HasSuffix(strings.ToLower(archive), ".iso") {
+			lower := strings.ToLower(archive)
+			if strings.HasSuffix(lower, ".iso") || strings.HasSuffix(lower, ".img") {
 				return true
 			}
 		}
@@ -360,11 +375,13 @@ func (x *Xtractr) decompressFiles(resp *Response) error {
 			MaxNested:      resp.X.MaxNested,
 			ExtrasMaxDepth: resp.X.ExtrasMaxDepth,
 			APEOpts:        resp.X.APEOpts,
+			PreserveExec:   resp.X.PreserveExec,
 		},
 		Started:  resp.Started,
 		Output:   resp.Output,
 		Archives: resp.Extras,
 		budget:   x.extrasBudget(resp),
+		budgets:  resp.budgets,
 	}
 	err = x.decompressArchives(nre)
 	// Combine the new Response with the existing response.
@@ -416,7 +433,7 @@ func (x *Xtractr) decompressArchives(resp *Response) error {
 // processArchives extracts one archive at a time.
 // Returns list of archive files extracted, size of data written and files written.
 func (x *Xtractr) processArchive(filename string, resp *Response) (uint64, []string, []string, error) {
-	err := os.MkdirAll(resp.Output, x.config.DirMode)
+	err := os.MkdirAll(resp.Output, permMode(x.config.DirMode, DefaultDirMode))
 	if err != nil {
 		return 0, nil, nil, NewExtractError(
 			fmt.Errorf("making output dir: %w", err),
@@ -426,12 +443,23 @@ func (x *Xtractr) processArchive(filename string, resp *Response) (uint64, []str
 
 	x.config.Debugf("Extracting File: %v to %v", filename, resp.Output)
 
+	// Top-level archives each get a full cap. Only extras consult every
+	// sibling: resp.budget is set for that pass, and resp.budgets is the
+	// parent list. Including peers on the top-level pass would make the
+	// second archive fit inside the first.
+	var peers []*progressTracker
+	if resp.budget != nil {
+		peers = resp.budgets
+	}
+
 	xFile := &XFile{
 		APEOpts:       resp.X.APEOpts,
 		FilePath:      filename,
 		OutputDir:     resp.Output,
 		FileMode:      x.config.FileMode,
 		DirMode:       x.config.DirMode,
+		PreserveExec:  resp.X.PreserveExec,
+		DisableSparse: x.config.DisableSparse,
 		Suffix:        x.config.Suffix,
 		Passwords:     resp.X.Passwords,
 		Password:      resp.X.Password,
@@ -444,6 +472,7 @@ func (x *Xtractr) processArchive(filename string, resp *Response) (uint64, []str
 		Updates:       resp.X.Updates,
 		Progress:      resp.X.Progress,
 		prog:          resp.budget,
+		ratioPeers:    peers,
 	}
 
 	if xFile.prog == nil {
@@ -582,7 +611,7 @@ func (x *Xtractr) createLogFile(resp *Response) {
 		x.config.Suffix, resp.Archives, resp.Extras, resp.X.Path, resp.Output, !resp.X.TempFolder, time.Now(),
 		strings.Join(resp.NewFiles, "\n  - "))
 
-	err := os.WriteFile(tmpFile, msg, x.config.FileMode)
+	err := os.WriteFile(tmpFile, msg, permMode(x.config.FileMode, DefaultFileMode))
 	if err != nil {
 		resp.NewFiles = resp.NewFiles[:len(resp.NewFiles)-1]
 
