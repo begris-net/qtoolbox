@@ -144,10 +144,8 @@ github.com/klauspost/compress/zstd/internal/xxhash
 # github.com/lithammer/fuzzysearch v1.1.8
 ## explicit; go 1.15
 github.com/lithammer/fuzzysearch/fuzzy
-# github.com/mariomac/gostream v0.10.1
-## explicit; go 1.24
-github.com/mariomac/gostream/item
-github.com/mariomac/gostream/order
+# github.com/mariomac/gostream v1.0.0
+## explicit; go 1.27.0
 github.com/mariomac/gostream/stream
 # github.com/mattn/go-runewidth v0.0.20
 ## explicit; go 1.20
