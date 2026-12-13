@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 )
 
@@ -49,6 +50,9 @@ var extension2function = []archive{
 	{Type: "gzip", Ext: ".gz", Fn: ChngInt(ExtractGzip)},
 	{Type: "gzip", Ext: ".gzip", Fn: ChngInt(ExtractGzip)},
 	{Type: "iso", Ext: ".iso", Fn: ChngInt(ExtractISO)},
+	// .img is also a raw disk image. ExtractFile always tries it; a folder
+	// search lists one only when the bytes are an ISO 9660 or UDF disc.
+	{Type: "iso", Ext: ".img", Fn: ChngInt(ExtractISO)},
 	{Type: "lz4", Ext: ".lz4", Fn: ChngInt(ExtractLZ4)},
 	{Type: "lzma", Ext: ".lz", Fn: ChngInt(ExtractLZMA)},
 	{Type: "lzma", Ext: ".lzip", Fn: ChngInt(ExtractLZMA)},
@@ -146,9 +150,12 @@ type XFile struct {
 	FilePath string
 	// Folder to extract archive into.
 	OutputDir string
-	// Write files with this mode.
+	// FileMode is the mode passed to open for extracted files. Umask still
+	// applies. Zero uses DefaultFileMode. Setuid, setgid, and sticky are
+	// discarded. Archive execute bits are kept only when PreserveExec is set.
 	FileMode os.FileMode
-	// Write folders with this mode.
+	// DirMode is the mode for extracted directories. Umask still applies.
+	// Zero uses DefaultDirMode. Setuid, setgid, and sticky are discarded.
 	DirMode os.FileMode
 	// Suffix brands cross-device copy siblings as a known extra extension
 	// (e.g. movie.mkv.xtractr_partial). Empty uses DefaultSuffix.
@@ -172,6 +179,15 @@ type XFile struct {
 	MaxRatio float64
 	// AllowSymlinks allows FilePath to be a symbolic link to an archive.
 	AllowSymlinks bool
+	// PreserveExec keeps archive execute bits for each class FileMode already
+	// grants. Off, FileMode is the mode passed to open. Umask still applies.
+	PreserveExec bool
+	// DisableSparse writes zero bytes instead of holes. Off, a run of 32 KiB
+	// of zeros is stored as a hole. A hole at the end of a file is closed with
+	// one zero byte so the file keeps its size. Progress and the byte caps
+	// still count the logical size. APE, FLAC, and CUE audio output do not
+	// use this path.
+	DisableSparse bool
 	// Progress is called periodically during file extraction.
 	// Contains info about the progress of the extraction.
 	// This is not called if an Updates channel is also provided.
@@ -193,9 +209,40 @@ type XFile struct {
 	// folder lags (FUSE) so the final move can Lstat paths we already wrote.
 	moveKnown []string
 	prog      *progressTracker
+	// ratioPeers are this folder's top-level budgets. An extra must fit every
+	// one of them: omitting an intermediate archive can make prog looser than
+	// a sibling, and the tighter leftover still applies.
+	ratioPeers []*progressTracker
 	// refused collects files not moved into place during Extract; it is
 	// copied into Response.Refused by processArchive.
 	refused []RefusedFile
+	// planted are the symlinks that were under OutputDir, not resolving
+	// outside it, before this extract wrote anything. A link or directory
+	// written in one's path can move it outside; see collectPlantedLinks.
+	// Collected once, before the first link write or directory creation (or
+	// before SquashRoot moves links), and guarded by plantedMu rather than a
+	// lock in this struct: password retries copy XFile.
+	planted          []plantedLink
+	plantedCollected bool
+	// topDirs are the top-level folder names this extract created. A format
+	// that lists files only would otherwise miss an empty sibling folder and
+	// squash the one that holds the files. Guarded by plantedMu: password
+	// retries copy XFile, so the lock cannot live on it.
+	topDirs map[string]struct{}
+	// dirTimes are the archive's own times for directory entries. A file
+	// written into a folder resets that folder's time, so these are applied
+	// after the last member. A zero time is a parent created for a member
+	// and is not recorded. Guarded by plantedMu, same as topDirs.
+	dirTimes map[string]time.Time
+	// written is the paths this extract created. Squash root detection uses
+	// these rather than the public file list: tar returns header names, and a
+	// header can name a file that already exists somewhere else. Guarded by
+	// plantedMu, like topDirs.
+	written []string
+	// onDisk, when set, tells link walks where an entry seen at a path is
+	// right now. SquashRoot sets it on a scoped copy to check links at the
+	// position they will have after the move. See linkWalk.
+	onDisk func(path string) string
 }
 
 // Debugf calls the debug method on the logger if it's not nil.
@@ -284,6 +331,7 @@ func ExtractFile(xFile *XFile) (size uint64, filesList, archiveList []string, er
 
 	sName := strings.ToLower(xFile.FilePath)
 	xFile.bindMoveFiles()
+	xFile.startBudget()
 
 	var extensionType string // archive type from matched extension, for error reporting when extraction fails
 
@@ -292,6 +340,8 @@ func ExtractFile(xFile *XFile) (size uint64, filesList, archiveList []string, er
 			continue
 		}
 
+		mark := xFile.markBudget()
+
 		size, filesList, archiveList, err = ext.Fn(xFile)
 		if err == nil {
 			return size, filesList, archiveList, nil
@@ -299,7 +349,15 @@ func ExtractFile(xFile *XFile) (size uint64, filesList, archiveList []string, er
 
 		// A resource cap aborts the extraction; do not re-extract via signature
 		// detection, which would reset the counters and could even report success.
-		if IsLimitError(err) {
+		// The same goes for a failure after a member was placed: the format was
+		// recognized, and that error is the result. A .tar.gz whose tar is
+		// extracted and then refused is still a valid gzip, and the fallback
+		// would gunzip it into OutputDir as a .tar and report success over the
+		// refusal, with the members left as they were. The budget says what this
+		// attempt placed; the return values do not. A shared budget's size counts
+		// the whole job, and a decompressor lists its output before it finds out
+		// the input is not its format.
+		if IsLimitError(err) || xFile.placedSince(mark) {
 			return size, filesList, archiveList, err
 		}
 
