@@ -39,8 +39,19 @@ var (
 	ErrMaxRatio = errors.New("extracted size exceeds maximum compression ratio")
 	// ErrMaxNested is returned when archives found in extract output exceed MaxNested.
 	ErrMaxNested = errors.New("nested archive count exceeds maximum")
+	// ErrMissingVolume is returned when a multi-volume RAR or 7-Zip set is not
+	// all on disk. That includes a later volume that has not arrived yet and a
+	// first volume that is missing, so a later volume was opened in its place.
+	// It is not a limit error: a later attempt can succeed once every volume
+	// is present.
+	ErrMissingVolume = errors.New("archive volume missing")
 	// ErrArchiveSymlink is returned when the archive path is a symbolic link.
 	ErrArchiveSymlink = errors.New("refusing to extract a symbolic link as an archive")
+	// ErrAsideTaken is returned when the name an entry is set aside under, while
+	// an archived link replaces it or a squashed root's children move up, is
+	// already in use: <name>.<brand>_aside exists, is a child of the squashed
+	// root, or is looked up by a link already in the output folder.
+	ErrAsideTaken = errors.New("name for setting an entry aside is in use")
 
 	// CUE sheet.
 

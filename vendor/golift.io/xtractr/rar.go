@@ -3,13 +3,33 @@ package xtractr
 /* How to extract a RAR file. */
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nwaples/rardecode/v2"
+)
+
+const (
+	rar4HeaderBytes     = 14
+	rar4BlockPrefix     = 7
+	rar4MainSize        = 13
+	rar4MainType        = 0x73
+	rar4FlagVolume      = 0x0001
+	rar4FlagComment     = 0x0002
+	rar4FlagNewNaming   = 0x0010
+	rar4FlagFirstVolume = 0x0100
+	rar4FlagBlockData   = 0x8000
+
+	// rar4Marker is the RAR 1.5/4 signature. RAR5 uses 0x01 in the last byte.
+	rar4Marker = "Rar!\x1a\x07\x00"
 )
 
 // ExtractRAR attempts to extract a file as a rar file.
@@ -18,7 +38,17 @@ func ExtractRAR(xFile *XFile) (size uint64, filesList, archiveList []string, err
 		return extractRAR(xFile)
 	}
 
-	// Try all the passwords.
+	return forRARPassword(xFile, tryRAR)
+}
+
+// forRARPassword tries Password first, then each of Passwords, and finally no
+// password. An incorrect password is retried. Any other error stops. try copies
+// the attempt tracker back onto xFile, including the no-password fallback, so a
+// later signature fallback keeps the same budget.
+func forRARPassword(
+	xFile *XFile,
+	try func(*XFile, string) (uint64, []string, []string, error),
+) (uint64, []string, []string, error) {
 	passwords := xFile.Passwords
 
 	if xFile.Password != "" { // If a single password is provided, try it first.
@@ -26,7 +56,7 @@ func ExtractRAR(xFile *XFile) (size uint64, filesList, archiveList []string, err
 	}
 
 	for idx, password := range passwords {
-		size, files, archives, err := tryRAR(xFile, password)
+		size, files, archives, err := try(xFile, password)
 
 		switch {
 		case err == nil:
@@ -41,9 +71,7 @@ func ExtractRAR(xFile *XFile) (size uint64, filesList, archiveList []string, err
 		}
 	}
 
-	// No password worked, try without a password. tryRAR copies the attempt
-	// tracker back so a later signature fallback keeps the same budget.
-	return tryRAR(xFile, "")
+	return try(xFile, "")
 }
 
 // tryRAR runs one extractRAR attempt on a copy (so Password can change) and
@@ -60,19 +88,19 @@ func tryRAR(xFile *XFile, password string) (uint64, []string, []string, error) {
 
 // extractRAR extracts a rar file. to a destination. This wraps github.com/nwaples/rardecode.
 func extractRAR(xFile *XFile) (uint64, []string, []string, error) {
-	rarReader, err := rardecode.OpenReader(xFile.FilePath, rardecode.Password(xFile.Password))
+	total, compressed, count, err := rarSetHeaders(xFile)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("rardecode.OpenReader: %w", err)
+		return 0, nil, nil, err
 	}
 
-	tracker, headerErr := xFile.archiveProgress(getUncompressedRarSize(rarReader, xFile.FilePath))
-	defer tracker.done() // getUncompressedRarSize closed rarReader
+	tracker, headerErr := xFile.archiveProgress(total, compressed, count)
+	defer tracker.done()
 
 	if headerErr != nil {
 		return 0, nil, nil, headerErr
 	}
 
-	rarReader, err = rardecode.OpenReader(xFile.FilePath, rardecode.Password(xFile.Password)) // open it again.
+	rarReader, err := rardecode.OpenReader(xFile.FilePath, rardecode.Password(xFile.Password)) // open it again.
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("rardecode.OpenReader: %w", err)
 	}
@@ -89,19 +117,137 @@ func extractRAR(xFile *XFile) (uint64, []string, []string, error) {
 	return xFile.prog.Wrote, files, normalizeVolumes(rarReader.Volumes(), xFile.FilePath), nil
 }
 
-func getUncompressedRarSize(rarReader *rardecode.ReadCloser, filePath string) (total, compressed uint64, count int) {
+// rarSetHeaders reads the headers of the RAR set that starts at xFile.FilePath
+// and extracts nothing. It returns ErrMissingVolume when the set is not all
+// on disk. total, compressed and count are what the ratio check needs, and
+// they are zero when err is not nil. Only FilePath and Password are read.
+func rarSetHeaders(xFile *XFile) (total, compressed uint64, count int, err error) {
+	if rar4LaterVolume(xFile.FilePath) {
+		return 0, 0, 0, fmt.Errorf("%w: %s", ErrMissingVolume, xFile.FilePath)
+	}
+
+	rarReader, err := rardecode.OpenReader(xFile.FilePath, rardecode.Password(xFile.Password))
+	if err != nil {
+		if errors.Is(err, rardecode.ErrBadVolumeNumber) {
+			// A RAR5 main header carries its volume number, and the first open expects 0.
+			return 0, 0, 0, fmt.Errorf("%w: %w", ErrMissingVolume, err)
+		}
+
+		return 0, 0, 0, fmt.Errorf("rardecode.OpenReader: %w", err)
+	}
+
+	return getUncompressedRarSize(rarReader, xFile) // closes rarReader
+}
+
+// rar4LaterVolume reports whether path is a RAR4 volume that follows another
+// volume. rardecode does not read the first-volume flag, so a later volume
+// opened on its own can look like a whole archive. A read error, a bad main
+// header CRC, or any other signature returns false, and that file is left to
+// the normal open.
+func rar4LaterVolume(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	buf := make([]byte, rar4HeaderBytes)
+	_, err = io.ReadFull(file, buf)
+
+	if err != nil || !bytes.Equal(buf[:len(rar4Marker)], []byte(rar4Marker)) || buf[9] != rar4MainType {
+		return false
+	}
+
+	flags := binary.LittleEndian.Uint16(buf[10:12])
+	if flags&rar4FlagVolume == 0 || flags&rar4FlagFirstVolume != 0 {
+		return false
+	}
+
+	// RAR 2.x set the volume flag and never the first-volume flag, and it
+	// named a first volume .rar. RAR 3.0 and later set the first-volume flag.
+	if flags&rar4FlagNewNaming == 0 && strings.EqualFold(filepath.Ext(path), ".rar") {
+		return false
+	}
+
+	return rar4MainCRC(file, buf)
+}
+
+// rar4MainCRC reports whether buf's main header matches its CRC. The flags are
+// trusted only after this, so a corrupt first volume is not a missing one.
+// file is positioned just after the 14 bytes in buf.
+func rar4MainCRC(file *os.File, buf []byte) bool {
+	flags := binary.LittleEndian.Uint16(buf[10:12])
+	if flags&rar4FlagBlockData != 0 {
+		return false
+	}
+
+	size := int(binary.LittleEndian.Uint16(buf[12:14]))
+	if flags&rar4FlagComment != 0 {
+		if size < rar4MainSize {
+			return false
+		}
+
+		size = rar4MainSize
+	} else if size < rar4BlockPrefix {
+		return false
+	}
+
+	extra := make([]byte, size-rar4BlockPrefix)
+
+	_, err := io.ReadFull(file, extra)
+	if err != nil {
+		return false
+	}
+
+	sum := crc32.NewIEEE()
+	_, _ = sum.Write(buf[9:rar4HeaderBytes])
+	_, _ = sum.Write(extra)
+
+	// The header stores the low 16 bits of the CRC32.
+	stored := uint32(binary.LittleEndian.Uint16(buf[7:9]))
+
+	return sum.Sum32()&0xffff == stored
+}
+
+// getUncompressedRarSize reads every file header, which walks every volume.
+// Only io.EOF ends the archive. Any other error is returned: summing the
+// volumes read so far would compare the claimed size against part of the
+// archive and could report a false compression ratio cap hit.
+func getUncompressedRarSize(
+	rarReader *rardecode.ReadCloser, xFile *XFile,
+) (total, compressed uint64, count int, err error) {
 	defer rarReader.Close()
 
 	for {
-		header, err := rarReader.Next()
-		if err != nil {
-			compressed = archiveFileSizes(normalizeVolumes(rarReader.Volumes(), filePath)...)
+		header, nextErr := rarReader.Next()
+		if nextErr != nil {
+			volumes := normalizeVolumes(rarReader.Volumes(), xFile.FilePath)
+			// Before the header ratio check. Sibling volumes are not FilePath.
+			xFile.omitNoted(volumes...)
+			compressed = archiveFileSizes(volumes...)
 
-			return total, compressed, count
+			return total, compressed, count, rarHeaderError(nextErr, count)
 		}
 
 		total += uint64(header.UnPackedSize)
 		count++
+	}
+}
+
+// rarHeaderError is nil at the end of the archive. A set that is not all on
+// disk becomes ErrMissingVolume: the next volume is not there, a file runs
+// past the last volume, or the first header continues a file from a volume
+// that was not opened.
+func rarHeaderError(err error, count int) error {
+	switch {
+	case errors.Is(err, io.EOF):
+		return nil
+	case errors.Is(err, fs.ErrNotExist), // the next volume is not on disk
+		errors.Is(err, rardecode.ErrUnexpectedArcEnd),               // a file runs past the last volume
+		count == 0 && errors.Is(err, rardecode.ErrInvalidFileBlock): // the set starts in an earlier volume
+		return fmt.Errorf("%w: %w", ErrMissingVolume, err)
+	default:
+		return fmt.Errorf("rarReader.Next: %w", err)
 	}
 }
 
@@ -122,7 +268,6 @@ func (x *XFile) unrar(rarReader *rardecode.ReadCloser) ([]string, error) {
 			Path:     x.clean(header.Name),
 			Data:     rarReader,
 			FileMode: header.Mode(),
-			DirMode:  x.DirMode,
 			Mtime:    header.ModificationTime,
 			Atime:    header.AccessTime,
 			Linkname: header.LinkTarget,
@@ -144,7 +289,7 @@ func (x *XFile) unrar(rarReader *rardecode.ReadCloser) ([]string, error) {
 		if header.IsDir {
 			x.Debugf("Writing archived directory: %s", file.Path)
 
-			err = x.mkDir(file.Path, header.Mode(), header.ModificationTime)
+			err = x.mkDir(file.Path, header.ModificationTime)
 			if err != nil {
 				return files, fmt.Errorf("making rar file dir: %w", err)
 			}
