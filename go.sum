@@ -12,8 +12,8 @@ github.com/MarvinJWendt/testza v0.5.2 h1:53KDo64C1z/h/d/stCYCPY69bt/OSwjq5KpFNwi
 github.com/MarvinJWendt/testza v0.5.2/go.mod h1:xu53QFE5sCdjtMCKk8YMQ2MnymimEctc4n3EjyIYvEY=
 github.com/Unpackerr/iso9660 v0.0.3 h1:WXXFIcmDLhnsKhXjPg2moUmHxhoUmIX7FLxrtqHJ7yQ=
 github.com/Unpackerr/iso9660 v0.0.3/go.mod h1:4Py6ZWQ+sUVo4BmmzZaFgOLcS3to5BMvH39TlOYNxhA=
-github.com/YoshikiShibata/gostream v0.0.0-20231110221303-1f6d7dc07388 h1:kuFVekiHIqIh2qqutYdzCNrcPYWYtq6FSw8KcBOG1Y0=
-github.com/YoshikiShibata/gostream v0.0.0-20231110221303-1f6d7dc07388/go.mod h1:r5lKVZJE/djGGHfIYNusXSF6GH92mT0Ql4gsextnrhs=
+github.com/YoshikiShibata/gostream v0.1.2 h1:l017GhwDg1p2Yqe7Z2UZRIsRsGB2C46wGwZqh8MXiEE=
+github.com/YoshikiShibata/gostream v0.1.2/go.mod h1:4phB0VJCTaoELxSclHIrzGunMP6UjAs0L69OcmA4EVM=
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/arduino/go-paths-helper v1.14.0 h1:b4C8KJa7CNz2XnzTWg97M3LAmzWSWrj+m/o5/skzv3Y=
