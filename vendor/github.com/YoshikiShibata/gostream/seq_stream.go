@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"time"
 
 	"github.com/YoshikiShibata/gostream/function"
 )
@@ -26,71 +27,91 @@ func (s *seqStream[T]) Parallel() streamImpl[T] {
 	// Directly create a parallel genericStream from the iter.Seq source.
 	// This eliminates the intermediate drain goroutines that
 	// genericStream.Parallel() would otherwise create.
-	nextReq := make(chan struct{}, goMaxProcs)
-	nextData := make(chan orderedData[T], goMaxProcs*2)
-	prevDone := make(chan struct{})
-
-	upstream := s.seq
-	go func() {
-		order := uint64(0)
-		upstream(func(v T) bool {
-			_, ok := <-nextReq
-			if !ok {
-				return false
-			}
-			nextData <- orderedData[T]{order: order, data: v}
-			order++
-			return true
-		})
-		close(nextData)
-		close(prevDone)
-		go func() {
-			for range nextReq {
-			}
-		}()
-	}()
-
-	return &genericStream[T]{
-		parallel:           true,
-		parallelCount:      goMaxProcs,
-		terminalCloseCount: goMaxProcs,
-		prevDone:           prevDone,
-		nextReq:            nextReq,
-		nextData:           nextData,
-	}
+	return s.newSource(true, goMaxProcs)
 }
 
-// toGenericStream converts a seqStream to a channel-based genericStream.
+// toGenericStream converts a seqStream to a non-parallel channel-based
+// genericStream.
 func (s *seqStream[T]) toGenericStream() *genericStream[T] {
-	nextReq := make(chan struct{}, goMaxProcs)
-	nextData := make(chan orderedData[T], goMaxProcs*2)
-	prevDone := make(chan struct{})
+	return s.newSource(false, 1)
+}
+
+// newSource starts a goroutine that feeds the elements of s, tagged with
+// their encounter order, into a source stage of a genericStream: one chunk
+// of as many elements as requested per request on nextReq. The goroutine stops iterating s as soon
+// as nextReq is closed, which happens when the pipeline finishes or is
+// cancelled (e.g. by Close or a short-circuiting operation).
+func (s *seqStream[T]) newSource(parallel bool, parallelCount int) *genericStream[T] {
+	nextReq := make(chan int, parallelCount)
+	nextData := make(chan []orderedData[T], parallelCount*2)
 
 	upstream := s.seq
+	fail := newPipelineFailure()
 	go func() {
-		order := uint64(0)
-		upstream(func(v T) bool {
-			_, ok := <-nextReq
-			if !ok {
-				return false
-			}
-			nextData <- orderedData[T]{order: order, data: v}
-			order++
-			return true
-		})
-		close(nextData)
-		close(prevDone)
-		go func() {
+		// User callbacks of the sequential stages (and FileLines read
+		// errors) run here. A panic is recorded and ends the stream.
+		defer func() {
+			close(nextData)
+			// Absorb requests until downstream closes nextReq.
 			for range nextReq {
 			}
 		}()
+		defer fail.recoverPanic()
+
+		// requested waits for downstream to request elements and returns
+		// how many. It returns false if the pipeline has finished or must
+		// stop early. Wait before upstream evaluates an element, not after:
+		// evaluating ahead would run user callbacks that nobody asked for.
+		// A callback that is still running when the last element is taken
+		// (e.g. the rest of a MapMulti mapper after emit) can finish after
+		// the terminal operation has returned.
+		requested := func() (int, bool) {
+			n, ok := <-nextReq
+			return n, ok && !fail.shouldStop()
+		}
+		n, ok := requested()
+		if !ok {
+			return
+		}
+
+		// A chunk is sent only when it is full, so a slow source (a pipe
+		// read by FileLines, Generate reading a channel) would delay every
+		// element by a whole chunk. size keeps chunks short when producing
+		// the elements takes long.
+		var size chunkSizer
+		want := min(n, size.next())
+		start := time.Now()
+
+		order := uint64(0)
+		var chunk []orderedData[T]
+		upstream(func(v T) bool {
+			chunk = append(chunk, orderedData[T]{order: order, data: v})
+			order++
+			if len(chunk) < want {
+				return !fail.shouldStop()
+			}
+			size.observe(len(chunk), time.Since(start))
+			nextData <- chunk
+			chunk = nil
+			n, ok = requested()
+			want = min(n, size.next())
+			start = time.Now()
+			return ok
+		})
+		// Answer the pending request with the last elements, if any;
+		// closing nextData answers it otherwise.
+		if len(chunk) > 0 && !fail.shouldStop() {
+			nextData <- chunk
+		}
 	}()
 
 	return &genericStream[T]{
-		parallelCount: 1,
-		prevDone:      prevDone,
+		parallel:      parallel,
+		parallelCount: parallelCount,
+		gapless:       true,
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 
@@ -175,6 +196,9 @@ func (s *seqStream[T]) Limit(maxSize int) streamImpl[T] {
 }
 
 func (s *seqStream[T]) Skip(n int) streamImpl[T] {
+	if n < 0 {
+		panic(fmt.Sprintf("n must not be negative: %v", n))
+	}
 	upstream := s.seq
 	return &seqStream[T]{
 		seq: func(yield func(T) bool) {
@@ -272,14 +296,14 @@ func (s *seqStream[T]) ReduceToOptional(
 	return OptionalEmpty[T]()
 }
 
-func (s *seqStream[T]) Min(less Less[T]) *Optional[T] {
+func (s *seqStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
 	foundAny := false
 	var result T
 	s.seq(func(v T) bool {
 		if !foundAny {
 			foundAny = true
 			result = v
-		} else if less(v, result) {
+		} else if cmp(v, result) < 0 {
 			result = v
 		}
 		return true
@@ -290,14 +314,14 @@ func (s *seqStream[T]) Min(less Less[T]) *Optional[T] {
 	return OptionalEmpty[T]()
 }
 
-func (s *seqStream[T]) Max(less Less[T]) *Optional[T] {
+func (s *seqStream[T]) Max(cmp func(a, b T) int) *Optional[T] {
 	foundAny := false
 	var result T
 	s.seq(func(v T) bool {
 		if !foundAny {
 			foundAny = true
 			result = v
-		} else if less(result, v) {
+		} else if cmp(v, result) > 0 {
 			result = v
 		}
 		return true

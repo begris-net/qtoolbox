@@ -2,7 +2,11 @@
 
 package gostream
 
-import "github.com/YoshikiShibata/gostream/function"
+import (
+	"sync"
+
+	"github.com/YoshikiShibata/gostream/function"
+)
 
 // streamImpl is the unexported implementation interface backing Stream[T].
 // Concrete implementations (seqStream, genericStream) satisfy this interface.
@@ -24,8 +28,8 @@ type streamImpl[T any] interface {
 	ToSlice() []T
 	Reduce(identity T, accumulator function.BinaryOperator[T]) T
 	ReduceToOptional(accumulator function.BinaryOperator[T]) *Optional[T]
-	Min(less Less[T]) *Optional[T]
-	Max(less Less[T]) *Optional[T]
+	Min(cmp func(a, b T) int) *Optional[T]
+	Max(cmp func(a, b T) int) *Optional[T]
 	Count() int
 	AnyMatch(predicate function.Predicate[T]) bool
 	AllMatch(predicate function.Predicate[T]) bool
@@ -39,8 +43,48 @@ type streamImpl[T any] interface {
 // derive from the same source share the same *closeState, so a handler
 // registered on one branch is observed by Close() on any branch.
 type closeState struct {
+	mu       sync.Mutex
 	handlers []func()
 	closed   bool
+}
+
+// add registers handler to be run by run.
+func (c *closeState) add(handler func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.handlers = append(c.handlers, handler)
+}
+
+// run executes the registered handlers in registration order, at most
+// once. It is safe to call on a nil *closeState and from several
+// goroutines. The handlers run without holding the lock, so a handler may
+// itself close other streams.
+func (c *closeState) run() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	handlers := c.handlers
+	c.mu.Unlock()
+
+	for _, h := range handlers {
+		h()
+	}
+}
+
+// concatCloseState returns the close state for a stream concatenated from
+// two streams: closing it closes a and then b, as Java's Stream.concat
+// does. It returns nil when neither input has close handlers.
+func concatCloseState(a, b *closeState) *closeState {
+	if a == nil && b == nil {
+		return nil
+	}
+	return &closeState{handlers: []func(){a.run, b.run}}
 }
 
 // Stream is a sequence of elements supporting sequential and parallel
@@ -59,12 +103,7 @@ func (s Stream[T]) with(impl streamImpl[T]) Stream[T] {
 // Close runs every close handler registered via OnClose (once), and
 // then closes the underlying implementation.
 func (s Stream[T]) Close() {
-	if s.close != nil && !s.close.closed {
-		s.close.closed = true
-		for _, h := range s.close.handlers {
-			h()
-		}
-	}
+	s.close.run()
 	s.impl.Close()
 }
 
@@ -78,7 +117,7 @@ func (s Stream[T]) OnClose(handler func()) Stream[T] {
 			close: &closeState{handlers: []func(){handler}},
 		}
 	}
-	s.close.handlers = append(s.close.handlers, handler)
+	s.close.add(handler)
 	return s
 }
 
@@ -170,7 +209,11 @@ func (s Stream[T]) MapMulti[R any](mapper func(t T, emit func(R))) Stream[R] {
 
 // ReduceWith performs a reduction on the elements of this stream, using
 // the provided identity value of type U, an accumulation function and a
-// combining function. It is the U-typed counterpart of Reduce.
+// combining function. It is the U-typed counterpart of Reduce. As in Java,
+// accumulator and combiner must be associative, but not necessarily
+// commutative, and combiner(identity, u) must equal u. A parallel stream
+// combines the partial results in encounter order, and does not call
+// combiner if it reduces a single chunk.
 func (s Stream[T]) ReduceWith[U any](
 	identity U,
 	accumulator function.BiFunction[U, T, U],
@@ -180,7 +223,10 @@ func (s Stream[T]) ReduceWith[U any](
 }
 
 // Collect performs a mutable reduction on the elements of this stream,
-// returning a container of type R.
+// returning a container of type R. combiner(a, b) merges b into a. As in
+// Java, accumulator and combiner must be associative, but not necessarily
+// commutative. A parallel stream combines the containers in encounter order,
+// and does not call combiner if it reduces a single chunk.
 func (s Stream[T]) Collect[R any](
 	supplier function.Supplier[R],
 	accumulator function.BiConsumer[R, T],
@@ -197,7 +243,9 @@ func (s Stream[T]) ToSlice() []T { return s.impl.ToSlice() }
 
 // Reduce performs a reduction on the elements of this stream, using
 // the provided identity value and an accumulation function, and returns
-// the reduced value.
+// the reduced value. As in Java, the function must be associative, but not
+// necessarily commutative: a parallel stream combines the elements in
+// encounter order.
 func (s Stream[T]) Reduce(identity T, accumulator function.BinaryOperator[T]) T {
 	return s.impl.Reduce(identity, accumulator)
 }
@@ -210,12 +258,16 @@ func (s Stream[T]) ReduceToOptional(accumulator function.BinaryOperator[T]) *Opt
 }
 
 // Min returns the minimum element of this stream according to the
-// provided Less.
-func (s Stream[T]) Min(less Less[T]) *Optional[T] { return s.impl.Min(less) }
+// provided comparison function, which returns a negative number when
+// a < b, a positive number when a > b and zero otherwise, like the cmp
+// argument of Sorted and slices.SortFunc. If several elements are minimal,
+// it returns the first one in encounter order, also on a parallel stream.
+func (s Stream[T]) Min(cmp func(a, b T) int) *Optional[T] { return s.impl.Min(cmp) }
 
 // Max returns the maximum element of this stream according to the
-// provided Less.
-func (s Stream[T]) Max(less Less[T]) *Optional[T] { return s.impl.Max(less) }
+// provided comparison function (see Min). If several elements are
+// maximal, it returns the first one in encounter order.
+func (s Stream[T]) Max(cmp func(a, b T) int) *Optional[T] { return s.impl.Max(cmp) }
 
 // Count returns the count of elements in this stream.
 func (s Stream[T]) Count() int { return s.impl.Count() }
@@ -239,7 +291,11 @@ func (s Stream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 }
 
 // FindFirst returns an Optional describing the first element of this
-// stream or an empty Optional if the stream is empty.
+// stream or an empty Optional if the stream is empty. On a parallel stream
+// on which an element may have been dropped since Parallel (by Filter,
+// Distinct, Limit, ...), the first element in encounter order can only be
+// known after every element has been seen, so FindFirst consumes the whole
+// stream; use FindAny if any element will do.
 func (s Stream[T]) FindFirst() *Optional[T] { return s.impl.FindFirst() }
 
 // FindAny returns an Optional describing some element of the stream, or

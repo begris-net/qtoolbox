@@ -5,7 +5,7 @@ package gostream
 import (
 	"cmp"
 	"slices"
-	"sync"
+	"time"
 
 	"github.com/YoshikiShibata/gostream/function"
 )
@@ -41,56 +41,20 @@ func mapImpl[T, R any](impl streamImpl[T], mapper function.Function[T, R]) strea
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
-	nextReq := make(chan struct{}, gs.parallelCount)
-	nextData := make(chan orderedData[R], gs.parallelCount*2)
-
-	closeCounter := gs.parallelCount
-	var lock sync.Mutex
-
-	closeChans := func() {
-		lock.Lock()
-		defer lock.Unlock()
-
-		if closeCounter > 1 {
-			closeCounter--
-			return
-		}
-
-		close(nextData)
-		close(gs.nextReq)
-		go func() {
-			for range nextReq {
-			}
-		}()
-	}
-
+	newGS := newStage[R](gs)
 	parallelCount := gs.parallelCount
 	for range parallelCount {
-		go func() {
-			for range nextReq {
-				gs.nextReq <- struct{}{}
-				od, ok := <-gs.nextData
-				if !ok {
-					closeChans()
-					return
-				}
-				r := mapper(od.data)
-				nextData <- orderedData[R]{
-					order: od.order,
-					data:  r,
-				}
+		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[R] {
+			mapped := make([]orderedData[R], len(c))
+			for i, od := range c {
+				mapped[i] = orderedData[R]{order: od.order, data: mapper(od.data)}
 			}
-		}()
+			return mapped
+		})
 	}
-
-	return &genericStream[R]{
-		parallel:      gs.parallel,
-		parallelCount: parallelCount,
-		nextReq:       nextReq,
-		nextData:      nextData,
-	}
+	return newGS
 }
 
 // mapMultiImpl applies mapper to each element of impl. The mapper emits
@@ -122,60 +86,126 @@ func mapMultiImpl[T, R any](
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
-	nextReq := make(chan struct{})
-	nextData := make(chan orderedData[R])
+	nextReq := make(chan int)
+	nextData := make(chan []orderedData[R])
+	fail := gs.failure()
 
 	go func() {
-		var buffered []R
-		bufIdx := 0
+		// Whether upstream is exhausted, mapper panicked, or downstream
+		// closed nextReq early: finish this stage, stop upstream, and
+		// absorb further requests until downstream closes nextReq.
+		defer func() {
+			close(nextData)
+			close(gs.nextReq)
+			for range nextReq {
+			}
+		}()
+		defer fail.recoverPanic()
+
+		// n is the size of the pending request. This goroutine always
+		// holds one, until downstream closes nextReq.
+		n, ok := <-nextReq
+		if !ok {
+			return
+		}
+
+		// want is the number of elements that the next chunk collects:
+		// at most n, and fewer when collecting them has been slow (a slow
+		// mapper), as in newSource. start is when collecting the next
+		// chunk began.
+		var size chunkSizer
+		want := min(n, size.next())
+		start := time.Now()
+
+		// out collects the elements of the next chunk, from as many
+		// elements of upstream as it takes.
+		var out []orderedData[R]
 		order := uint64(0)
 
-		for range nextReq {
-			// If we still have buffered outputs from the previous input,
-			// emit one and wait for the next request.
-			if bufIdx < len(buffered) {
-				nextData <- orderedData[R]{order: order, data: buffered[bufIdx]}
-				order++
-				bufIdx++
-				continue
-			}
+		// inputs and outputs count the elements of upstream mapped so far
+		// and the elements the mapper emitted for them. Upstream is asked
+		// for as many elements as should fill the room left in out at the
+		// rate seen so far (upstreamRequest), as in flatMapImpl.
+		inputs, outputs := 0, 0
 
-			// Otherwise pull from upstream until the mapper produces at
-			// least one output, or upstream is exhausted.
-			for {
-				gs.nextReq <- struct{}{}
-				od, ok := <-gs.nextData
+		// emit collects every element the mapper emits for one element of
+		// upstream; they are sent once the mapper returns. The mapper
+		// cannot be interrupted, so suspending it in emit would leave it
+		// running after downstream has finished: its callbacks and panics
+		// would come after the terminal op returned. Like Java, an
+		// element's emissions are therefore buffered whole.
+		emit := func(r R) {
+			out = append(out, orderedData[R]{order: order, data: r})
+			order++
+			outputs++
+		}
+
+		// pending holds the elements of upstream not mapped yet: upstream
+		// may send more than requested.
+		var pending []orderedData[T]
+		for {
+			// The mapper may emit nothing for a long time, so check
+			// before each element, not only for each request.
+			if fail.shouldStop() {
+				return
+			}
+			if len(pending) == 0 {
+				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
+				c, ok := <-gs.nextData
 				if !ok {
-					close(nextData)
-					close(gs.nextReq)
-					go func() {
-						for range nextReq {
-						}
-					}()
+					if len(out) > 0 {
+						nextData <- out // answers the pending request
+					}
 					return
 				}
-				buffered = buffered[:0]
-				bufIdx = 0
-				mapper(od.data, func(r R) {
-					buffered = append(buffered, r)
-				})
-				if len(buffered) > 0 {
-					nextData <- orderedData[R]{order: order, data: buffered[bufIdx]}
-					order++
-					bufIdx++
-					break
+				pending = c
+			}
+			od := pending[0]
+			pending = pending[1:]
+			inputs++
+			mapper(od.data, emit)
+			if len(out) >= want {
+				size.observe(len(out), time.Since(start))
+				nextData <- out
+				out = nil
+				if n, ok = <-nextReq; !ok {
+					return
 				}
+				want = min(n, size.next())
+				start = time.Now()
 			}
 		}
 	}()
 
 	return &genericStream[R]{
 		parallelCount: 1,
+		gapless:       true, // orders are assigned as 0, 1, 2, ...
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
+}
+
+// upstreamRequest returns the number of elements of upstream that
+// mapMultiImpl and flatMapImpl ask for to fill room more elements, after
+// inputs elements of upstream gave outputs elements: as many as should fill
+// room at that rate, and one before anything has been emitted. Asking for
+// one element at a time would cost a hand-off per element of upstream,
+// which dominates when each element gives few; asking for more would
+// evaluate elements of upstream that may not be needed (Limit). Elements are
+// still evaluated ahead when later elements give more than earlier ones.
+//
+// The result never exceeds room, like Filter, which reads at most as many
+// elements as were requested: when elements give fewer than one element
+// each, the rate alone would ask for elements that may block or panic
+// although no downstream stage needs them.
+func upstreamRequest(room, inputs, outputs int) int {
+	if outputs == 0 {
+		return 1
+	}
+	return max(1, min(room, room*inputs/outputs))
 }
 
 // flatMapImpl applies mapper to each element of impl and flattens the resulting
@@ -201,12 +231,15 @@ func flatMapImpl[T, R any](
 							return true
 						})
 					} else {
-						for _, r := range rStream.ToSlice() {
+						// Read a parallel inner stream one element at a
+						// time, as Java does: it may be infinite.
+						rStream.impl.(*genericStream[R]).forEachOrdered(func(r R) bool {
 							if !yield(r) {
 								stopped = true
-								break
+								return false
 							}
-						}
+							return true
+						})
 					}
 					return !stopped
 				})
@@ -215,50 +248,180 @@ func flatMapImpl[T, R any](
 	}
 
 	gs := impl.(*genericStream[T])
-	gs.validateState()
+	gs.markConsumed()
 
-	nextReq := make(chan struct{})
-	nextData := make(chan orderedData[R])
-
-	var rgs *genericStream[R]
-
-	offset := uint64(0)
-	lastOrder := uint64(0)
+	nextReq := make(chan int)
+	nextData := make(chan []orderedData[R])
+	fail := gs.failure()
 
 	go func() {
-		for range nextReq {
-			for {
-				if rgs == nil {
-					gs.nextReq <- struct{}{}
-					od, ok := <-gs.nextData
-					if !ok {
-						close(nextData)
-						close(gs.nextReq)
-						go func() {
-							for range nextReq {
-							}
-						}()
-						return
-					}
+		// rgs is the parallel inner stream being read, if any.
+		var rgs *genericStream[R]
 
-					r := mapper(od.data)
-					rgs = asGenericStream(r.impl)
+		// Whether upstream is exhausted, a panic was recorded, or
+		// downstream closed nextReq early: stop the current inner stream,
+		// finish this stage, stop upstream, and absorb further requests
+		// until downstream closes nextReq.
+		defer func() {
+			if rgs != nil {
+				close(rgs.nextReq)
+			}
+			close(nextData)
+			close(gs.nextReq)
+			for range nextReq {
+			}
+		}()
+		defer fail.recoverPanic()
+
+		// n is the size of the pending request. This goroutine always
+		// holds one, until downstream closes nextReq.
+		n, ok := <-nextReq
+		if !ok {
+			return
+		}
+
+		// want is the number of elements that the next chunk collects:
+		// at most n, and fewer when collecting them has been slow (a
+		// slow inner stream), as in newSource. start is when collecting
+		// the next chunk began.
+		var size chunkSizer
+		want := min(n, size.next())
+		start := time.Now()
+
+		// answer sends c downstream and waits for the next request. It
+		// returns false if downstream has finished.
+		answer := func(c []orderedData[R]) bool {
+			nextData <- c
+			n, ok = <-nextReq
+			want = min(n, size.next())
+			start = time.Now()
+			return ok
+		}
+
+		// out collects the elements of the next chunk, from as many inner
+		// streams as it takes. order is the order of the next element.
+		var out []orderedData[R]
+		order := uint64(0)
+
+		// inputs and outputs count the elements of upstream mapped so far
+		// and the elements their inner streams had. Upstream is asked for
+		// as many elements as should fill the room left in out at the
+		// rate seen so far (upstreamRequest).
+		inputs, outputs := 0, 0
+
+		// emit adds r to out and answers the request once out holds want
+		// elements. Called from the iteration of a
+		// sequential inner stream, it suspends that iteration until the
+		// next request: no element is evaluated before it is requested.
+		// It returns false when the stage must end.
+		emit := func(r R) bool {
+			out = append(out, orderedData[R]{order: order, data: r})
+			order++
+			outputs++
+			if len(out) >= want {
+				size.observe(len(out), time.Since(start))
+				c := out
+				out = nil
+				if !answer(c) {
+					return false
 				}
+			}
+			return !fail.shouldStop()
+		}
 
-				rgs.nextReq <- struct{}{}
-				r, ok := <-rgs.nextData
+		// pending holds the elements of upstream not mapped yet: upstream
+		// may send more than requested.
+		var pending []orderedData[T]
+		for {
+			if fail.shouldStop() {
+				return
+			}
+			if len(pending) == 0 {
+				gs.nextReq <- upstreamRequest(want-len(out), inputs, outputs)
+				c, ok := <-gs.nextData
 				if !ok {
-					close(rgs.nextReq)
-					rgs = nil
-					offset += lastOrder + 1
-				} else {
-					lastOrder = r.order
-					nextData <- orderedData[R]{
-						order: r.order + offset,
-						data:  r.data,
+					if len(out) > 0 {
+						nextData <- out // answers the pending request
 					}
+					return
+				}
+				pending = c
+			}
+			od := pending[0]
+			pending = pending[1:]
+			inputs++
+
+			r := mapper(od.data)
+
+			// A sequential inner stream is iterated on this goroutine:
+			// starting a source goroutine for each one would cost far
+			// more than the elements of a small inner stream.
+			if rss, isSeq := r.impl.(*seqStream[R]); isSeq {
+				stopped := false
+				rss.seq(func(v R) bool {
+					if !emit(v) {
+						stopped = true
+						return false
+					}
+					return true
+				})
+				if stopped {
+					return
+				}
+				continue
+			}
+
+			// A parallel inner stream sends its chunks in any order, so
+			// each of them is sent on its own, after the elements
+			// collected so far, with its orders shifted past them.
+			inner := r.impl.(*genericStream[R])
+			// The mapper may return a parallel stream that has already
+			// been consumed (or returned before); this panics with
+			// consumedMessage before rgs is set, so that the deferred
+			// function does not close a channel this stage does not own.
+			inner.markConsumed()
+			inner.failure().parent.Store(fail)
+			rgs = inner
+			if len(out) > 0 {
+				c := out
+				out = nil
+				if !answer(c) {
+					return
+				}
+			}
+			base := order
+			maxOrder := uint64(0)
+			seen := false
+			for {
+				if fail.shouldStop() {
+					return
+				}
+				rgs.nextReq <- n
+				c, ok := <-rgs.nextData
+				if !ok {
 					break
 				}
+				outputs += len(c)
+				for i := range c {
+					if !seen || c[i].order > maxOrder {
+						maxOrder = c[i].order
+						seen = true
+					}
+					c[i].order += base
+				}
+				if !answer(c) {
+					return
+				}
+			}
+			close(rgs.nextReq)
+			rgs = nil
+			// A panic in the inner pipeline ends the inner stream early;
+			// report it as a panic of this one.
+			if fail.adopt(inner.fail) {
+				return
+			}
+			if seen {
+				order = base + maxOrder + 1
 			}
 		}
 	}()
@@ -268,6 +431,7 @@ func flatMapImpl[T, R any](
 		parallelCount: 1,
 		nextReq:       nextReq,
 		nextData:      nextData,
+		fail:          fail,
 	}
 }
 
@@ -282,7 +446,7 @@ func Of[T any](data ...T) Stream[T] {
 func Distinct[T comparable](stream Stream[T]) Stream[T] {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		upstream := ss.seq
-		return Stream[T]{impl: &seqStream[T]{
+		return stream.with(&seqStream[T]{
 			seq: func(yield func(T) bool) {
 				seen := make(map[T]struct{})
 				upstream(func(v T) bool {
@@ -293,44 +457,36 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 					return yield(v)
 				})
 			},
-		}}
+		})
 	}
 
 	s := stream.impl.(*genericStream[T])
-	s.validateState()
+	s.markConsumed()
 
 	gs := &genericStream[T]{
 		parallelCount: 1,
+		closeCount:    1,
 		prevReq:       s.nextReq,
-		prevData:      s.nextData,
-		nextReq:       make(chan struct{}),
-		nextData:      make(chan orderedData[T]),
+		nextReq:       make(chan int),
+		nextData:      make(chan []orderedData[T]),
+		fail:          s.failure(),
 	}
 
-	go func() {
-		seen := make(map[T]bool)
-
-		for range gs.nextReq {
-			od, ok := gs.getPrevData()
-			if !ok {
-				gs.close()
-				return
+	// Hashing an interface value whose dynamic type is not comparable
+	// panics; transform recovers it.
+	seen := make(map[T]bool)
+	go transform(gs, s.nextData, func(c []orderedData[T]) []orderedData[T] {
+		kept := c[:0]
+		for _, od := range c {
+			if !seen[od.data] {
+				seen[od.data] = true
+				kept = append(kept, od)
 			}
-
-			for seen[od.data] {
-				od, ok = gs.getPrevData()
-				if !ok {
-					gs.close()
-					return
-				}
-			}
-			gs.nextData <- od
-			seen[od.data] = true
 		}
-		gs.close()
-	}()
+		return kept
+	})
 
-	return Stream[T]{impl: gs}
+	return stream.with(gs)
 }
 
 // Sorted returns a stream consisting of the elements of stream, sorted
@@ -338,7 +494,7 @@ func Distinct[T comparable](stream Stream[T]) Stream[T] {
 func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		upstream := ss.seq
-		return Stream[T]{impl: &seqStream[T]{
+		return stream.with(&seqStream[T]{
 			seq: func(yield func(T) bool) {
 				var data []T
 				upstream(func(v T) bool {
@@ -352,36 +508,31 @@ func Sorted[T cmp.Ordered](stream Stream[T]) Stream[T] {
 					}
 				}
 			},
-		}}
+		})
 	}
 
 	s := stream.impl.(*genericStream[T])
-	s.validateState()
+	s.markConsumed()
 
 	prevReq := s.nextReq
 	prevData := s.nextData
 
 	var dataSlice []T
 	for {
-		prevReq <- struct{}{}
-		od, ok := <-prevData
+		prevReq <- maxChunkSize
+		c, ok := <-prevData
 		if !ok {
 			break
 		}
-		dataSlice = append(dataSlice, od.data)
+		for _, od := range c {
+			dataSlice = append(dataSlice, od.data)
+		}
 	}
 	close(prevReq)
+	s.failure().rethrow()
 
-	slices.SortFunc(dataSlice, func(a, b T) int {
-		if a == b {
-			return 0
-		}
-		if a < b {
-			return -1
-		}
-		return 1
-	})
-	return Of(dataSlice...)
+	slices.SortFunc(dataSlice, cmp.Compare[T])
+	return stream.with(newSeqStream(dataSlice...))
 }
 
 // reduceWithImpl performs a reduction on impl into a value of type U, using
@@ -403,37 +554,20 @@ func reduceWithImpl[T, U any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.validateState()
-
-	prevReq := s.nextReq
-	prevData := s.nextData
-
-	results := make(chan U)
-
-	parallelCount := s.parallelCount
-	for range parallelCount {
-		go func() {
-			result := identity
-			for {
-				prevReq <- struct{}{}
-				od, ok := <-prevData
-				if !ok {
-					break
-				}
-				result = accumulator(result, od.data)
-			}
-			results <- result
-		}()
+	partials := foldChunks(s.orderedValues(), s.parallelCount, func(chunk []T) U {
+		result := identity
+		for _, v := range chunk {
+			result = accumulator(result, v)
+		}
+		return result
+	})
+	if len(partials) == 0 {
+		return identity
 	}
-
-	result := identity
-	for range parallelCount {
-		result = combiner(result, <-results)
+	result := partials[0]
+	for _, partial := range partials[1:] {
+		result = combiner(result, partial)
 	}
-
-	close(prevReq)
-	close(results)
-
 	return result
 }
 
@@ -456,39 +590,20 @@ func collectImpl[T, R any](
 	}
 
 	s := impl.(*genericStream[T])
-	s.validateState()
-
-	prevReq := s.nextReq
-	prevData := s.nextData
-
-	results := make(chan R)
-
-	parallelCount := s.parallelCount
-	for range parallelCount {
-		go func() {
-
-			result := supplier()
-			for {
-				prevReq <- struct{}{}
-				od, ok := <-prevData
-				if !ok {
-					break
-				}
-				accumulator(result, od.data)
-			}
-			results <- result
-		}()
+	containers := foldChunks(s.orderedValues(), s.parallelCount, func(chunk []T) R {
+		container := supplier()
+		for _, v := range chunk {
+			accumulator(container, v)
+		}
+		return container
+	})
+	if len(containers) == 0 {
+		return supplier()
 	}
-
-	result := supplier()
-	for range parallelCount {
-		combiner(result, <-results)
+	for _, container := range containers[1:] {
+		combiner(containers[0], container)
 	}
-
-	close(prevReq)
-	close(results)
-
-	return result
+	return containers[0]
 }
 
 // CollectByCollector performs mutable reduction operation on the elements of
@@ -510,16 +625,16 @@ func CollectByCollector[T, R, A any](
 	return collector.Finisher()(a)
 }
 
-// Empty returns an empty Stream
+// Empty returns an empty sequential Stream.
 func Empty[T any]() Stream[T] {
 	return Stream[T]{impl: &seqStream[T]{
 		seq: func(yield func(T) bool) {},
 	}}
 }
 
-// Iterate returns an infinite sequential ordered Stream produces by iterative
-// appliation of a function f to an initial element seed, producing a Stream
-// consisiting of seed, f(seed), f(f(seed)), etc.
+// Iterate returns an infinite sequential ordered Stream produced by iterative
+// application of a function f to an initial element seed, producing a Stream
+// consisting of seed, f(seed), f(f(seed)), etc.
 func Iterate[T any](seed T, f function.UnaryOperator[T]) Stream[T] {
 	return Stream[T]{impl: &seqStream[T]{
 		seq: func(yield func(T) bool) {
@@ -581,76 +696,133 @@ func Concat[T any](a, b Stream[T]) Stream[T] {
 		if bss, bOk := b.impl.(*seqStream[T]); bOk {
 			aSeq := ass.seq
 			bSeq := bss.seq
-			return Stream[T]{impl: &seqStream[T]{
-				seq: func(yield func(T) bool) {
-					stopped := false
-					aSeq(func(v T) bool {
-						if !yield(v) {
-							stopped = true
-							return false
+			return Stream[T]{
+				impl: &seqStream[T]{
+					seq: func(yield func(T) bool) {
+						stopped := false
+						aSeq(func(v T) bool {
+							if !yield(v) {
+								stopped = true
+								return false
+							}
+							return true
+						})
+						if !stopped {
+							bSeq(yield)
 						}
-						return true
-					})
-					if !stopped {
-						bSeq(yield)
-					}
+					},
 				},
-			}}
+				close: concatCloseState(a.close, b.close),
+			}
 		}
 	}
 
+	// Validate both inputs before starting a source goroutine or marking
+	// anything consumed, so that a panic leaves nothing running.
+	agen, aIsGen := a.impl.(*genericStream[T])
+	bgen, bIsGen := b.impl.(*genericStream[T])
+	if aIsGen && bIsGen && agen == bgen {
+		panic(consumedMessage)
+	}
+	if aIsGen {
+		agen.checkNotConsumed()
+	}
+	if bIsGen {
+		bgen.checkNotConsumed()
+	}
+
 	ags := asGenericStream(a.impl)
-	bgs := asGenericStream(b.impl)
-	ags.validateState()
-	bgs.validateState()
+	ags.markConsumed()
+
+	// b is started only when a is exhausted, unless it is already a
+	// running parallel pipeline.
+	bss, _ := b.impl.(*seqStream[T])
+	var bgs *genericStream[T]
+	if bIsGen {
+		bgs = bgen
+		bgs.markConsumed()
+	}
 
 	// The concatenated stream is always not parallel.
 	gs := &genericStream[T]{
 		parallelCount: 1,
-		nextReq:       make(chan struct{}),
-		nextData:      make(chan orderedData[T]),
+		closeCount:    1,
+		nextReq:       make(chan int),
+		nextData:      make(chan []orderedData[T]),
+		fail:          newPipelineFailure(),
+	}
+	ags.failure().parent.Store(gs.fail)
+	if bgs != nil {
+		bgs.failure().parent.Store(gs.fail)
 	}
 
 	go func() {
-		gs.prevReq = ags.nextReq
-		gs.prevData = ags.nextData
+		cur := ags
 		switchedToB := false
 
+		// Elements of b are placed after every element of a: their
+		// orders are shifted past the largest order seen in a. In a
+		// parallel a, the last element to arrive need not carry the
+		// largest order.
 		offset := uint64(0)
-		lastOrder := uint64(0)
+		maxOrder := uint64(0)
+		seenA := false
 
-		for range gs.nextReq {
-			data, ok := gs.getPrevData()
-			if !ok {
-				if switchedToB {
-					gs.close()
-					return
-				}
-
-				gs.prevReq = bgs.nextReq
-				gs.prevData = bgs.nextData
-				switchedToB = true
-				offset = lastOrder + 1
-
-				data, ok = gs.getPrevData()
-				if !ok {
-					gs.close()
-					return
-				}
+		defer func() {
+			close(gs.nextData)
+			// Stop the input being read, and b if it was never read.
+			close(cur.nextReq)
+			if !switchedToB && bgs != nil {
+				close(bgs.nextReq)
 			}
-			lastOrder = data.order
-			gs.nextData <- orderedData[T]{
-				order: data.order + offset,
-				data:  data.data,
+			// Absorb requests until downstream closes gs.nextReq.
+			for range gs.nextReq {
+			}
+		}()
+
+		for n := range gs.nextReq {
+			for {
+				if gs.fail.shouldStop() {
+					return
+				}
+				cur.nextReq <- n
+				c, ok := <-cur.nextData
+				if ok {
+					for i := range c {
+						if !switchedToB && (!seenA || c[i].order > maxOrder) {
+							maxOrder = c[i].order
+							seenA = true
+						}
+						c[i].order += offset
+					}
+					gs.nextData <- c
+					break
+				}
+				// An input that panicked ends early; report its panic
+				// instead of continuing with b.
+				if gs.fail.adopt(cur.fail) || switchedToB {
+					return
+				}
+
+				// a is exhausted: stop it and continue with b.
+				close(ags.nextReq)
+				if bgs == nil {
+					bgs = bss.toGenericStream()
+					bgs.failure().parent.Store(gs.fail)
+				}
+				cur = bgs
+				switchedToB = true
+				if seenA {
+					offset = maxOrder + 1
+				}
 			}
 		}
-		gs.close()
 	}()
 
-	return Stream[T]{impl: gs}
+	return Stream[T]{impl: gs, close: concatCloseState(a.close, b.close)}
 }
 
-// Returns the sum of elements in this stream.
+// Sum returns the sum of the elements of stream, or zero if it is empty.
 func Sum[T Number](stream Stream[T]) T {
 	if ss, ok := stream.impl.(*seqStream[T]); ok {
 		var sum T
@@ -662,7 +834,8 @@ func Sum[T Number](stream Stream[T]) T {
 	}
 
 	gs := stream.impl.(*genericStream[T])
-	gs.validateState()
+	gs.startTerminal()
+	defer gs.failure().rethrow()
 
 	if !gs.parallel {
 		var sum T
@@ -688,52 +861,61 @@ func Sum[T Number](stream Stream[T]) T {
 	for range parallelCount {
 		sum += <-sums
 	}
-	close(sums)
 	return sum
 }
 
 // Range returns a sequential ordered Stream from startInclusive to
-// endExclusive (exclusive) by an incremental step of 1.
-func Range[T Number](
-	startInclusive T,
-	endExclusive T,
-) Stream[T] {
-	return Iterate(
-		startInclusive,
-		func(t T) T {
-			return t + 1
+// endExclusive (exclusive) by an incremental step of 1. The stream is
+// empty if endExclusive is not greater than startInclusive.
+func Range[T Integer](startInclusive, endExclusive T) Stream[T] {
+	return Stream[T]{impl: &seqStream[T]{
+		seq: func(yield func(T) bool) {
+			for v := startInclusive; v < endExclusive; v++ {
+				if !yield(v) {
+					return
+				}
+			}
 		},
-	).Limit(int(endExclusive - startInclusive))
+	}}
 }
 
-// RangeClosed returns a sequential ordered Stream from staticInclusive to
-// endInclusive (inclusive) by an incremental step of 1.
-func RangeClosed[T Number](
-	startInclusive T,
-	endInclusive T,
-) Stream[T] {
-	return Iterate(
-		startInclusive,
-		func(t T) T {
-			return t + 1
+// RangeClosed returns a sequential ordered Stream from startInclusive to
+// endInclusive (inclusive) by an incremental step of 1. The stream is
+// empty if endInclusive is less than startInclusive. It stops at
+// endInclusive even if that is the largest value of T.
+func RangeClosed[T Integer](startInclusive, endInclusive T) Stream[T] {
+	return Stream[T]{impl: &seqStream[T]{
+		seq: func(yield func(T) bool) {
+			if endInclusive < startInclusive {
+				return
+			}
+			for v := startInclusive; ; v++ {
+				if !yield(v) || v == endInclusive {
+					return
+				}
+			}
 		},
-	).Limit(int(endInclusive - startInclusive + 1))
+	}}
 }
 
-// Max returns the maximum element of a stream.
-func Max[T Number](
-	stream Stream[T],
-) *Optional[T] {
-	return stream.Max(func(x, y T) bool {
-		return x < y
-	})
+// Max returns the maximum element of stream, using the built-in max: for
+// floating-point types, the result is NaN if any element is NaN.
+func Max[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	// The built-in max gives the same result in any order, so a parallel
+	// stream need not hold the elements to combine them in encounter order.
+	if gs, ok := stream.impl.(*genericStream[T]); ok {
+		return gs.reduceUnordered(func(a, b T) T { return max(a, b) })
+	}
+	return stream.ReduceToOptional(func(a, b T) T { return max(a, b) })
 }
 
-// Min returns the minimum element of a stream.
-func Min[T Number](
-	stream Stream[T],
-) *Optional[T] {
-	return stream.Min(func(x, y T) bool {
-		return x < y
-	})
+// Min returns the minimum element of stream, using the built-in min: for
+// floating-point types, the result is NaN if any element is NaN.
+func Min[T cmp.Ordered](stream Stream[T]) *Optional[T] {
+	// The built-in min gives the same result in any order, so a parallel
+	// stream need not hold the elements to combine them in encounter order.
+	if gs, ok := stream.impl.(*genericStream[T]); ok {
+		return gs.reduceUnordered(func(a, b T) T { return min(a, b) })
+	}
+	return stream.ReduceToOptional(func(a, b T) T { return min(a, b) })
 }
