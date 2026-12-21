@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/BooleanCat/go-functional v1.1.0
-	github.com/YoshikiShibata/gostream v0.1.2
+	github.com/YoshikiShibata/gostream v0.2.7
 	github.com/codeclysm/extract/v4 v4.0.2
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/google/go-github/v57 v57.0.0
@@ -60,7 +60,6 @@ require (
 	go4.org v0.0.0-20261028031214-ed6929a230fe // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/crypto/openpgp v0.1.0-deprecated // indirect
-	golang.org/x/exp v0.0.0-20250811191247-51f88131bc50 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/term v0.49.0 // indirect
