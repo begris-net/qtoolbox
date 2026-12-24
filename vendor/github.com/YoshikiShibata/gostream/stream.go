@@ -148,7 +148,8 @@ func (s Stream[T]) Filter(predicate function.Predicate[T]) Stream[T] {
 }
 
 // Sorted returns a stream consisting of the elements of this stream,
-// according to the provided cmp.
+// sorted according to the provided cmp. As in Java, the sort is stable:
+// equal elements keep their encounter order, also in a parallel stream.
 func (s Stream[T]) Sorted(cmp func(a, b T) int) Stream[T] {
 	return s.with(s.impl.Sorted(cmp))
 }
@@ -213,7 +214,8 @@ func (s Stream[T]) MapMulti[R any](mapper func(t T, emit func(R))) Stream[R] {
 // accumulator and combiner must be associative, but not necessarily
 // commutative, and combiner(identity, u) must equal u. A parallel stream
 // combines the partial results in encounter order, and does not call
-// combiner if it reduces a single chunk.
+// combiner if it reduces a single chunk. As in Java, it may call combiner
+// concurrently on different goroutines, with different partial results.
 func (s Stream[T]) ReduceWith[U any](
 	identity U,
 	accumulator function.BiFunction[U, T, U],
@@ -293,7 +295,7 @@ func (s Stream[T]) NoneMatch(predicate function.Predicate[T]) bool {
 // FindFirst returns an Optional describing the first element of this
 // stream or an empty Optional if the stream is empty. On a parallel stream
 // on which an element may have been dropped since Parallel (by Filter,
-// Distinct, Limit, ...), the first element in encounter order can only be
+// Limit, Skip, ...), the first element in encounter order can only be
 // known after every element has been seen, so FindFirst consumes the whole
 // stream; use FindAny if any element will do.
 func (s Stream[T]) FindFirst() *Optional[T] { return s.impl.FindFirst() }

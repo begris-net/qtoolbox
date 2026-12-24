@@ -215,17 +215,42 @@ primes := gostream.RangeClosed[int64](2, 10_000).
 Notes on parallel streams:
 
 - `ToSlice` and `FindFirst` return elements in encounter order.
+- A parallel stream made from a source of known size (`Of`, `Range`,
+  `RangeClosed`) splits it, as a Java `Spliterator` does: each goroutine of
+  the first stage takes the next range of elements itself, with no goroutine
+  feeding them. `Map`, `Filter` and `Peek` after it run on those same
+  goroutines, as in Java, rather than on goroutines of their own: a short
+  stream then costs little more than its terminal operation. Make the stream
+  parallel right after creating it (`Of(...).Parallel().Map(...)`, not
+  `Of(...).Map(...).Parallel()`) to benefit from it.
 - As in Java, the reductions (`Reduce`, `ReduceToOptional`, `ReduceWith`,
   `Collect` and the collectors) give the same result as a sequential stream
   for any associative function, such as string concatenation: they combine
   the elements in encounter order. To do so, they hold every element in
-  memory before combining them, as `ToSlice` does. `Min` and `Max` return
+  memory before combining them, as `ToSlice` does. `Reduce`,
+  `ReduceToOptional` and `ReduceWith` then combine the partial results in a
+  balanced tree, each level in parallel (`Reduce` and `ReduceToOptional`
+  also reduce each chunk in a balanced tree). This matters when combining
+  costs more as the values grow, as `big.Int` multiplication does. `Min` and `Max` return
   the first of several equal elements.
+- As in Java, `Sorted` is stable, also after `Parallel()`: equal elements keep
+  their encounter order. A parallel `Sorted` sorts ranges of the elements on
+  several goroutines and merges them, also in parallel, and returns a parallel
+  stream. Like the sequential one, it holds every element in memory, but it
+  reads them when `Sorted` is called rather than when the terminal operation
+  starts.
+- A parallel `Distinct` keeps the first occurrence of each element in
+  encounter order, as the sequential one does. As Java does for an ordered
+  stream, it reads every element when `Distinct` is called, removes the
+  duplicates on several goroutines and returns a parallel stream. So, unlike
+  the sequential `Distinct`, it does not end on an infinite stream: `Limit` it
+  first.
 - A parallel `FindFirst` stops as soon as the first element arrives if no
   element can have been dropped upstream (only `Map`, `Peek`, `MapMulti`,
-  `Sequential` since `Parallel()`). In that case `FindFirst` and `FindAny`
-  keep a single request in flight, so their mappers do not run concurrently.
-  After a `Filter`, `Distinct`, `Limit`, ... it cannot know which element
+  `Sequential` since `Parallel()` or a parallel `Sorted` or `Distinct`). In
+  that case `FindFirst` and `FindAny` keep a single request in flight, so
+  their mappers do not run concurrently.
+  After a `Filter`, `Limit`, `Skip`, ... it cannot know which element
   comes first until it has seen all of them, so it
   consumes the whole stream: use `FindAny` when any element will do, and
   `Limit` an infinite stream first.

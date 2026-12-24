@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/BooleanCat/go-functional v1.1.0
-	github.com/YoshikiShibata/gostream v0.2.7
+	github.com/YoshikiShibata/gostream v0.2.12
 	github.com/codeclysm/extract/v4 v4.0.2
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc
 	github.com/google/go-github/v57 v57.0.0

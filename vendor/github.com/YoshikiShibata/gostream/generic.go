@@ -27,7 +27,10 @@ type orderedData[T any] struct {
 // closes nextData and prevReq, which tells the upstream stage to finish as
 // well. A terminal operation closes nextReq via terminalClose() when done,
 // which ends the workers of the last stage and, through them, the whole
-// pipeline.
+// pipeline. A stage reads its upstream stage only through take, because a
+// split source (see splitSource) and a fused stage (see fuse) have no
+// worker and no channel: their readers build their chunks on their own
+// goroutine.
 //
 // Elements travel in chunks ([]orderedData[T]): a hand-off between two
 // goroutines costs hundreds of nanoseconds, far more than a cheap callback.
@@ -85,6 +88,15 @@ type genericStream[T any] struct {
 
 	nextReq  chan int
 	nextData chan []orderedData[T]
+
+	// split is set on a source stage made from a sizedSource. Its readers
+	// take ranges of elements from it directly (see take), so it has no
+	// goroutine and no nextData.
+	split *splitSource[T]
+
+	// fused is set on a stage fused into its readers (see fuse): it has no
+	// goroutine, and take calls fused on the reader's goroutine.
+	fused func(n int) ([]orderedData[T], int, bool)
 
 	// fail records the first panic raised by a user callback in any
 	// goroutine of the pipeline, and tells producers to stop early. Stages
@@ -211,13 +223,6 @@ func (cs *chunkSizer) observe(n int, elapsed time.Duration) {
 	}
 	want := int64(n) * int64(chunkWork) / int64(elapsed)
 	cs.n = int(max(1, min(want, int64(limit))))
-}
-
-// timed calls f and returns how long it took.
-func timed(f func()) time.Duration {
-	start := time.Now()
-	f()
-	return time.Since(start)
 }
 
 func newGenericStream[T any](gs *genericStream[T]) *genericStream[T] {
@@ -395,36 +400,180 @@ func (gs *genericStream[T]) terminalClose() {
 	close(gs.nextReq)
 }
 
-// pull requests a chunk of about n elements from upstream, whose chunks
-// arrive on in, and waits for it. It returns false when upstream is
-// exhausted or the pipeline must stop early (see shouldStop).
-func pull[T, R any](gs *genericStream[R], in <-chan []orderedData[T], n int) ([]orderedData[T], bool) {
+// pull requests a chunk of about n elements from upstream and waits for it.
+// It returns false when upstream is exhausted or the pipeline must stop early
+// (see shouldStop). See take for claimed.
+func pull[T, R any](gs *genericStream[R], upstream *genericStream[T], n int) (c []orderedData[T], claimed int, ok bool) {
 	if gs.fail.shouldStop() {
-		return nil, false
+		return nil, 0, false
 	}
-	gs.prevReq <- n
-	c, ok := <-in
+	return upstream.take(n)
+}
+
+// take requests a chunk of about n elements from this stage and waits for
+// it, on the reader's goroutine. It returns false when the stage has no more
+// elements.
+//
+// A local stage (see isLocal) builds the chunk on the reader's goroutine
+// instead: a split source from the next range of indexes, a fused stage by
+// taking chunks from its own upstream and applying its callback. Then
+// claimed is the number of elements taken from the split source for the
+// chunk, so that the reader can size its requests from the time spent on
+// them (see chunkTimer); it is 0 for a stage that is not local. A split
+// source checks shouldStop itself, since nothing else stops it.
+func (gs *genericStream[T]) take(n int) (c []orderedData[T], claimed int, ok bool) {
+	switch {
+	case gs.split != nil:
+		if gs.fail.shouldStop() {
+			return nil, 0, false
+		}
+		c, ok := gs.split.take(n)
+		return c, len(c), ok
+	case gs.fused != nil:
+		return gs.fused(n)
+	}
+	gs.nextReq <- n
+	c, ok = <-gs.nextData
+	return c, 0, ok
+}
+
+// isLocal reports whether gs runs on the goroutines of its readers: it is a
+// split source, or a stage fused into them. Every stage above it is local
+// too, so the pipeline up to gs has no goroutine.
+func (gs *genericStream[T]) isLocal() bool {
+	return gs.split != nil || gs.fused != nil
+}
+
+// takeRecovering is take for a reader that runs no user callback of its
+// own and so does not recover panics (Concat): the callbacks of a fused
+// stage run on the reader's goroutine. A panic in take, which can only come
+// from them, is recorded in the pipeline of gs and ends gs, as if it had
+// been raised on a goroutine of gs.
+func (gs *genericStream[T]) takeRecovering(n int) (c []orderedData[T], ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			gs.failure().record(r)
+			c, ok = nil, false
+		}
+	}()
+	c, _, ok = gs.take(n)
 	return c, ok
 }
 
-// transform runs one worker of stage gs, which reads the chunks of upstream
-// from in. For each request, it pulls chunks and applies f to them until f
-// returns a non-empty chunk, which it sends downstream. Each pull asks for
-// no more elements than downstream did, and for fewer if f is expensive.
+// transformStage returns a stage that applies f to the chunks of gs,
+// dropping the chunks that f empties; gapless says whether f never drops an
+// element. If gs is local, the stage is fused (see fuse). Otherwise it
+// runs parallelCount workers (transform).
+func transformStage[T, R any](
+	gs *genericStream[T],
+	gapless bool,
+	f func(c []orderedData[T]) []orderedData[R],
+) *genericStream[R] {
+	if gs.isLocal() {
+		return fuse(gs, gapless, f)
+	}
+	newGS := newStage[R](gs)
+	newGS.gapless = gs.gapless && gapless
+	for range gs.parallelCount {
+		go transform(newGS, gs, f)
+	}
+	return newGS
+}
+
+// fuse returns a stage, with no goroutine and no channel, whose readers
+// apply f themselves to the chunks they take from gs, which must be local.
+// This is how Java runs a parallel pipeline: each thread takes a part of the
+// source and runs every stateless operation on it, rather than handing each
+// element from a thread per operation to the next. A hand-off between
+// goroutines costs far more than a cheap callback, and a stage of workers
+// costs their start and their close protocol, which dominate a short stream.
+//
+// Every reader recovers panics (serve, terminalChunkLoop, the custom stages,
+// or takeRecovering), so a panic in f reaches the caller as one raised on a
+// worker. The readers already run concurrently, as the workers of a stage
+// would. nextReq is never read, like that of a split source: closing it
+// only has to be harmless.
+func fuse[T, R any](
+	gs *genericStream[T],
+	gapless bool,
+	f func(c []orderedData[T]) []orderedData[R],
+) *genericStream[R] {
+	return &genericStream[R]{
+		parallel:      gs.parallel,
+		parallelCount: gs.parallelCount,
+		gapless:       gs.gapless && gapless,
+		nextReq:       make(chan int),
+		fused: func(n int) ([]orderedData[R], int, bool) {
+			claimed := 0
+			for {
+				c, k, ok := gs.take(n)
+				claimed += k
+				if !ok {
+					return nil, claimed, false
+				}
+				if out := f(c); len(out) > 0 {
+					return out, claimed, true
+				}
+			}
+		},
+		fail: gs.failure(),
+	}
+}
+
+// chunkTimer measures the time that a reader spends on a chunk, for its
+// chunkSizer: the time in its callbacks per element of the chunk, or, if
+// upstream is local, the time in take and the callbacks per element taken
+// from the split source (claimed), which includes the callbacks of the fused
+// stages, run in take. It reads the clock only twice per chunk.
+type chunkTimer struct {
+	local bool
+	start time.Time
+}
+
+// beforeTake is called before take, and afterTake after it, before the
+// callbacks.
+func (t *chunkTimer) beforeTake() {
+	if t.local {
+		t.start = time.Now()
+	}
+}
+
+func (t *chunkTimer) afterTake() {
+	if !t.local {
+		t.start = time.Now()
+	}
+}
+
+// observe records in size the time since the clock was read for a chunk of
+// n elements, claimed of them from the split source.
+func (t *chunkTimer) observe(size *chunkSizer, n, claimed int) {
+	if t.local {
+		n = claimed
+	}
+	size.observe(n, time.Since(t.start))
+}
+
+// transform runs one worker of stage gs, which reads the chunks of
+// upstream. For each request, it pulls chunks and applies f to them until f
+// returns a non-empty chunk, which it sends downstream. Each pull asks for no
+// more elements than downstream did, and for fewer if f is expensive.
 func transform[T, R any](
 	gs *genericStream[R],
-	in <-chan []orderedData[T],
+	upstream *genericStream[T],
 	f func(c []orderedData[T]) []orderedData[R],
 ) {
 	var size chunkSizer
+	timer := chunkTimer{local: upstream.isLocal()}
 	gs.serve(func(n int) bool {
 		for {
-			c, ok := pull(gs, in, min(n, size.next()))
+			timer.beforeTake()
+			c, claimed, ok := pull(gs, upstream, min(n, size.next()))
 			if !ok {
 				return false
 			}
-			var out []orderedData[R]
-			size.observe(len(c), timed(func() { out = f(c) }))
+			timer.afterTake()
+			out := f(c)
+			timer.observe(&size, len(c), claimed)
 			if len(out) > 0 {
 				gs.nextData <- out
 				return true
@@ -487,14 +636,16 @@ func (gs *genericStream[T]) terminalChunkLoop(maxSize int, f func(c []orderedDat
 	defer gs.failure().recoverPanic()
 
 	var size chunkSizer
+	timer := chunkTimer{local: gs.isLocal()}
 	for {
-		gs.nextReq <- min(maxSize, size.next())
-		c, ok := <-gs.nextData
+		timer.beforeTake()
+		c, claimed, ok := gs.take(min(maxSize, size.next()))
 		if !ok {
 			return
 		}
-		more := true
-		size.observe(len(c), timed(func() { more = f(c) }))
+		timer.afterTake()
+		more := f(c)
+		timer.observe(&size, len(c), claimed)
 		if !more {
 			gs.failure().stop()
 			return
@@ -546,7 +697,7 @@ func (gs *genericStream[T]) Parallel() streamImpl[T] {
 
 	parallelCount := newGS.parallelCount
 	for range parallelCount {
-		go newGS.drain(gs.nextData)
+		go newGS.drain(gs)
 	}
 
 	return newGS
@@ -566,7 +717,7 @@ func (gs *genericStream[T]) Sequential() streamImpl[T] {
 	newGS.nextReq = make(chan int, 1)
 	newGS.nextData = make(chan []orderedData[T], 2)
 
-	go newGS.drain(gs.nextData)
+	go newGS.drain(gs)
 
 	return newGS
 }
@@ -577,9 +728,9 @@ func (gs *genericStream[T]) IsParallel() bool {
 
 // drain passes chunks through unchanged, asking upstream for as many
 // elements as downstream asked for.
-func (gs *genericStream[T]) drain(in <-chan []orderedData[T]) {
+func (gs *genericStream[T]) drain(upstream *genericStream[T]) {
 	gs.serve(func(n int) bool {
-		c, ok := pull(gs, in, n)
+		c, _, ok := pull(gs, upstream, n)
 		if ok {
 			gs.nextData <- c
 		}
@@ -590,22 +741,15 @@ func (gs *genericStream[T]) drain(in <-chan []orderedData[T]) {
 func (gs *genericStream[T]) Filter(predicate function.Predicate[T]) streamImpl[T] {
 	gs.markConsumed()
 
-	newGS := newGenericStream(gs)
-	newGS.gapless = false // may drop elements
-
-	parallelCount := gs.parallelCount
-	for range parallelCount {
-		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
-			kept := c[:0]
-			for _, od := range c {
-				if predicate(od.data) {
-					kept = append(kept, od)
-				}
+	return transformStage(gs, false, func(c []orderedData[T]) []orderedData[T] {
+		kept := c[:0]
+		for _, od := range c {
+			if predicate(od.data) {
+				kept = append(kept, od)
 			}
-			return kept
-		})
-	}
-	return newGS
+		}
+		return kept
+	})
 }
 
 // Close cancels the pipeline if no operation has been applied to this
@@ -646,58 +790,35 @@ func (gs *genericStream[T]) ForEach(action function.Consumer[T]) {
 }
 
 func (gs *genericStream[T]) Sorted(cmp func(a, b T) int) streamImpl[T] {
-	gs.startTerminal()
+	return gs.sorted(func(s []T) { sortStableFunc(s, cmp) }, cmp)
+}
 
-	var dataSlice []T
-
+// sorted collects the elements in encounter order, sorts each of up to
+// parallelCount ranges with sortRange and merges them with cmp, in parallel
+// (parallelSort). Collecting in encounter order rather than arrival order
+// is what keeps the sort stable after Parallel(). Like the sequential Sorted,
+// it reads every element before it can pass on the first one, but it does so
+// now rather than when the terminal operation starts. The result is a
+// parallel stream if gs is one, as in Java.
+func (gs *genericStream[T]) sorted(sortRange func(s []T), cmp func(a, b T) int) streamImpl[T] {
+	values := gs.orderedValues()
 	if !gs.parallel {
-		gs.terminalOp(func(t T) {
-			dataSlice = append(dataSlice, t)
-		})
-	} else {
-		slices := make(chan []T)
-
-		parallelCount := gs.parallelCount
-		for range parallelCount {
-			go func() {
-				var slice []T
-
-				gs.terminalOp(func(t T) {
-					slice = append(slice, t)
-				})
-
-				slices <- slice
-			}()
-		}
-
-		for range parallelCount {
-			slice := <-slices
-			dataSlice = append(dataSlice, slice...)
-		}
+		sortRange(values)
+		return newSeqStream(values...)
 	}
-
-	gs.failure().rethrow()
-
-	slices.SortFunc(dataSlice, cmp)
-	return newSeqStream(dataSlice...)
+	parallelSort(values, gs.parallelCount, sortRange, cmp)
+	return newSeqStream(values...).parallelStream(gs.parallelCount)
 }
 
 func (gs *genericStream[T]) Peek(action function.Consumer[T]) streamImpl[T] {
 	gs.markConsumed()
 
-	newGS := newGenericStream(gs)
-
-	parallelCount := gs.parallelCount
-	for range parallelCount {
-		go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
-			for _, od := range c {
-				action(od.data)
-			}
-			return c
-		})
-	}
-
-	return newGS
+	return transformStage(gs, true, func(c []orderedData[T]) []orderedData[T] {
+		for _, od := range c {
+			action(od.data)
+		}
+		return c
+	})
 }
 
 func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
@@ -715,19 +836,19 @@ func (gs *genericStream[T]) Limit(maxSize int) streamImpl[T] {
 	// number of elements.
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
-	go newGS.limit(gs.nextData, maxSize)
+	go newGS.limit(gs, maxSize)
 	return newGS
 }
 
 // limit asks upstream for no more elements than are still needed, but
 // upstream may send more: a chunk is cut to the remaining count.
-func (gs *genericStream[T]) limit(in <-chan []orderedData[T], maxSize int) {
+func (gs *genericStream[T]) limit(upstream *genericStream[T], maxSize int) {
 	remaining := maxSize
 	gs.serve(func(n int) bool {
 		if remaining == 0 {
 			return false
 		}
-		c, ok := pull(gs, in, min(n, remaining))
+		c, _, ok := pull(gs, upstream, min(n, remaining))
 		if !ok {
 			return false
 		}
@@ -754,7 +875,7 @@ func (gs *genericStream[T]) Skip(n int) streamImpl[T] {
 	newGS.closeCount = 1
 
 	toSkip := n
-	go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+	go transform(newGS, gs, func(c []orderedData[T]) []orderedData[T] {
 		skipped := min(toSkip, len(c))
 		toSkip -= skipped
 		return c[skipped:]
@@ -773,7 +894,7 @@ func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImp
 	newGS.parallelCount = 1
 	newGS.closeCount = 1
 
-	go newGS.takeWhile(gs.nextData, predicate)
+	go newGS.takeWhile(gs, predicate)
 	return newGS
 }
 
@@ -783,9 +904,9 @@ func (gs *genericStream[T]) TakeWhile(predicate function.Predicate[T]) streamImp
 // terminalOpMatchOrdered). Upstream may still send a larger chunk (MapMulti,
 // FlatMap): at the first element that does not match, it sends the elements
 // before it, if any, and finishes.
-func (gs *genericStream[T]) takeWhile(in <-chan []orderedData[T], predicate function.Predicate[T]) {
+func (gs *genericStream[T]) takeWhile(upstream *genericStream[T], predicate function.Predicate[T]) {
 	gs.serve(func(int) bool {
-		c, ok := pull(gs, in, 1)
+		c, _, ok := pull(gs, upstream, 1)
 		if !ok {
 			return false
 		}
@@ -815,7 +936,7 @@ func (gs *genericStream[T]) DropWhile(predicate function.Predicate[T]) streamImp
 	newGS.closeCount = 1
 
 	dropping := true
-	go transform(newGS, gs.nextData, func(c []orderedData[T]) []orderedData[T] {
+	go transform(newGS, gs, func(c []orderedData[T]) []orderedData[T] {
 		if !dropping {
 			return c
 		}
@@ -902,40 +1023,24 @@ func (gs *genericStream[T]) Reduce(
 	accumulator function.BinaryOperator[T],
 ) T {
 	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
-		result := identity
-		for _, v := range chunk {
-			result = accumulator(result, v)
-		}
-		return result
+		return accumulator(identity, reduceTree(chunk, accumulator))
 	})
 	if len(partials) == 0 {
 		return identity
 	}
-	result := partials[0]
-	for _, partial := range partials[1:] {
-		result = accumulator(result, partial)
-	}
-	return result
+	return combineTree(partials, accumulator)
 }
 
 func (gs *genericStream[T]) ReduceToOptional(
 	accumulator function.BinaryOperator[T],
 ) *Optional[T] {
 	partials := foldChunks(gs.orderedValues(), gs.parallelCount, func(chunk []T) T {
-		result := chunk[0]
-		for _, v := range chunk[1:] {
-			result = accumulator(result, v)
-		}
-		return result
+		return reduceTree(chunk, accumulator)
 	})
 	if len(partials) == 0 {
 		return OptionalEmpty[T]()
 	}
-	result := partials[0]
-	for _, partial := range partials[1:] {
-		result = accumulator(result, partial)
-	}
-	return OptionalOf(result)
+	return OptionalOf(combineTree(partials, accumulator))
 }
 
 // reduceUnordered is ReduceToOptional for an accumulator that is also
@@ -1012,6 +1117,60 @@ func foldChunks[E, A any](values []E, n int, fold func(chunk []E) A) []A {
 	wg.Wait()
 	fail.rethrow()
 	return results
+}
+
+// reduceTreeLeaf is the length below which reduceTree folds from left to
+// right: recursing down to single elements would only add calls.
+const reduceTreeLeaf = 16
+
+// reduceTree reduces values, which must not be empty, by splitting them in
+// halves recursively, on the caller's goroutine. It calls accumulator as many
+// times as a left fold does, but on operands of similar size, which matters
+// when its cost grows with the size of its operands: a left fold combines an
+// ever-growing result with each element in turn. Any bracketing gives the
+// same result, because accumulator must be associative.
+func reduceTree[T any](values []T, accumulator func(a, b T) T) T {
+	if len(values) < reduceTreeLeaf {
+		result := values[0]
+		for _, v := range values[1:] {
+			result = accumulator(result, v)
+		}
+		return result
+	}
+	mid := len(values) / 2
+	return accumulator(reduceTree(values[:mid], accumulator), reduceTree(values[mid:], accumulator))
+}
+
+// combineTree combines partials, which are in encounter order, into one value
+// by combining adjacent pairs level by level, the pairs of a level in parallel.
+// Combining in a balanced tree rather than from left to right matters when the
+// cost of combine grows with the size of its operands (big.Int
+// multiplication, slice concatenation): a left fold combines an ever-growing
+// result with each partial in turn on one goroutine. Any bracketing gives the
+// same result, because combine must be associative. A panic in combine is
+// re-raised on the caller's goroutine after the level's goroutines finish.
+func combineTree[A any](partials []A, combine func(a, b A) A) A {
+	for len(partials) > 2 {
+		next := make([]A, (len(partials)+1)/2)
+		fail := newPipelineFailure()
+		var wg sync.WaitGroup
+		for i := 0; i+1 < len(partials); i += 2 {
+			wg.Go(func() {
+				defer fail.recoverPanic()
+				next[i/2] = combine(partials[i], partials[i+1])
+			})
+		}
+		if len(partials)%2 == 1 {
+			next[len(next)-1] = partials[len(partials)-1]
+		}
+		wg.Wait()
+		fail.rethrow()
+		partials = next
+	}
+	if len(partials) == 2 {
+		return combine(partials[0], partials[1])
+	}
+	return partials[0]
 }
 
 func (gs *genericStream[T]) Min(cmp func(a, b T) int) *Optional[T] {
